@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>调度轨迹回放 · reAGV</title>
+    <style>
+      /* VIEWER_CSS */
+    </style>
+  </head>
+  <body>
+    <header class="mast">
+      <div class="mast-inner">
+        <div class="identity">
+          <span class="brandmark" aria-hidden="true"><i></i><i></i><i></i></span><b>reAGV</b
+          ><span class="divider"></span><span>仓储调度</span>
+        </div>
+        <button id="help" class="help"><span aria-hidden="true">?</span> 操作说明</button>
+      </div>
+    </header>
+    <main>
+      <section class="intro" aria-label="运行汇总">
+        <div>
+          <h1>调度轨迹回放</h1>
+          <p id="scene"></p>
+        </div>
+        <div class="metrics">
+          <div><label>回放时长</label><strong id="durationStat"></strong></div>
+          <div><label>途中停车</label><strong id="stopsStat"></strong></div>
+          <div><label>途中累计等待</label><strong id="waitStat"></strong></div>
+        </div>
+      </section>
+      <div class="workspace">
+        <section class="panel map-panel">
+          <div class="panel-head">
+            <h2>仓库地图</h2>
+            <div class="map-tools">
+              <select id="horizon" aria-label="前方路线范围">
+                <option value="20000">未来 20 秒</option>
+                <option value="5000">未来 5 秒</option>
+                <option value="issued">仅已下发</option>
+              </select>
+              <button id="sweep" aria-pressed="true" title="显示或隐藏车身扫掠区域">
+                扫掠区域
+              </button>
+              <button
+                id="nodeNames"
+                aria-pressed="false"
+                title="显示导航节点名称，放大可看密集节点"
+              >
+                节点名称
+              </button>
+              <button id="follow" aria-pressed="false" title="跟随选中的车辆">跟车</button
+              ><button id="fitFleet" title="定位当前所有车辆">定位全车</button
+              ><button id="fitMap" title="查看完整仓库地图">全图</button>
+            </div>
+          </div>
+          <div class="map-stage" id="mapStage">
+            <canvas
+              id="map"
+              tabindex="0"
+              aria-label="作业地图，可点击车辆，拖动平移，滚轮缩放"
+            ></canvas>
+            <div class="map-id" id="mapStatus"></div>
+            <div class="scale" aria-hidden="true">
+              <span id="scaleLabel"></span><i id="scaleBar"></i>
+            </div>
+            <div class="zoom">
+              <button id="zoomIn" aria-label="放大地图">＋</button
+              ><button id="zoomOut" aria-label="缩小地图">−</button>
+            </div>
+            <div class="map-key">
+              <span><i class="line-issued"></i>已下发</span
+              ><span id="laterKey"><i class="line-later"></i>后续回放</span
+              ><span id="sweepKey"><i class="area-key"></i>分段扫掠</span>
+              <button
+                id="reservation"
+                aria-pressed="true"
+                title="显示所选车已下发行驶和转向动作的预留包络"
+              >
+                <i class="reserve-key"></i>预留包络
+              </button>
+            </div>
+          </div>
+          <div class="map-foot">
+            <div class="fleet-key" id="fleetKey"></div>
+            <span id="areaReadout"></span>
+          </div>
+        </section>
+        <aside class="panel inspect">
+          <div class="panel-head">
+            <h2>运行检查</h2>
+            <span id="inspectClock" class="small-clock"></span>
+          </div>
+          <div class="tabs" aria-label="检查项目">
+            <button data-tab="stops">停车 <span id="stopCount"></span></button>
+            <button data-tab="fleet">车辆 <span id="carCount"></span></button>
+            <button data-tab="orders">任务 <span id="jobCount"></span></button>
+          </div>
+          <div class="list-head">
+            <b id="listTitle"></b
+            ><select id="sort" aria-label="停车排序">
+              <option value="duration">时长优先</option>
+              <option value="time">时间顺序</option>
+            </select>
+          </div>
+          <div class="list" id="list"></div>
+          <div class="detail" id="detail" aria-label="当前选择详情"></div>
+        </aside>
+      </div>
+      <section class="panel timeline">
+        <div class="timeline-head">
+          <h2>车辆时间线</h2>
+          <div class="legend">
+            <span><i class="leg-drive"></i>行驶</span><span><i class="leg-turn"></i>转向</span
+            ><span><i class="leg-service"></i>装卸</span><span><i class="leg-wait"></i>停车</span
+            ><span id="returnKey" hidden><i class="leg-return"></i>回泊</span
+            ><span id="prestartKey" hidden><i class="prestart"></i>等待出发</span
+            ><span><i class="leg-idle"></i>待命</span>
+          </div>
+        </div>
+        <div class="transport">
+          <button id="play" class="primary" aria-label="播放">
+            <span aria-hidden="true">▶</span> 播放
+          </button>
+          <div class="skip">
+            <button id="prev" aria-label="上一次停车" title="上一次停车">❮</button
+            ><button id="next" aria-label="下一次停车" title="下一次停车">❯</button>
+          </div>
+          <select id="speed" aria-label="播放速度">
+            <option value=".25">0.25×</option>
+            <option value=".5">0.5×</option>
+            <option value="1" selected>1×</option>
+            <option value="2">2×</option>
+            <option value="4">4×</option>
+            <option value="8">8×</option>
+          </select>
+          <div class="readout">
+            <strong id="clock"></strong><span class="time-end" id="timeEnd"></span>
+          </div>
+          <div class="transport-ends">
+            <button id="rewind" class="text-btn">回到起点</button>
+            <button id="toEnd" class="text-btn">跳到结束</button>
+          </div>
+        </div>
+        <div class="tracks">
+          <div id="laneLabels"></div>
+          <div id="trackArea">
+            <div id="ticks"></div>
+            <input id="scrub" type="range" min="0" step="1" value="0" aria-label="回放时间" />
+            <div id="lanes"></div>
+            <div id="cursor" aria-hidden="true"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+    <dialog id="guide">
+      <div class="panel-head">
+        <h2>回放操作</h2>
+        <button id="closeHelp" aria-label="关闭说明">×</button>
+      </div>
+      <dl>
+        <dt>前方路线与扫掠区域</dt>
+        <dd>
+          实线是此刻已下发的行驶段，虚线预览当前任务随后实际走的路段。两根货叉指向车头。每条边和每次转向分别显示扫掠色块，面积读数对应所选车当前段或下一段。斜纹显示所选车已下发动作的空间包络，长路段按子段时间分批占用和释放。
+        </dd>
+        <dt>定位停车</dt>
+        <dd>
+          点右侧停车记录，查看等待车辆、占用方和托盘位置。点「回看前 5
+          秒」可播放停车前的接近过程。地图上的琥珀色虚线标出调度记录关联的节点、路段或工位。
+        </dd>
+        <dt>查看车或单</dt>
+        <dd>点地图车标或切换检查页签；任务详情可跳到取货、卸货或离站时刻。</dd>
+        <dt>移动地图</dt>
+        <dd>
+          箭头表示路段允许的行驶方向，双向路段有相反的箭头。点「节点名称」显示编号，放大可看密集节点。拖动平移，滚轮缩放，点「定位全车」找回当前车辆。
+        </dd>
+        <dt>查看停靠</dt>
+        <dd>
+          时间线上的斜纹行驶段是空车回泊。地图用「停」和「充」标记停车点和充电点，点击「跳到结束」查看最终停靠位置。
+        </dd>
+        <dt>播放与定位</dt>
+        <dd>
+          空格播放或暂停，左右方向键移动 1 秒，按住 Shift 移动 10 秒。点击或拖动车道可以精确定位。
+        </dd>
+      </dl>
+    </dialog>
+    <script id="replay-data" type="application/json">
+      /* REPLAY_DATA */
+    </script>
+    <script>
+      /* PREVIEW_JS */
+    </script>
+    <script>
+      /* MAP_JS */
+    </script>
+    <script>
+      /* VIEWER_JS */
+    </script>
+  </body>
+</html>

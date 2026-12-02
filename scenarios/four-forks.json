@@ -1,0 +1,136 @@
+{
+  "scenarioId": "jxyg-2l-four-forks",
+  "endTimeMs": 1800000,
+  "vehicles": [
+    {
+      "vehicleId": "fork-001",
+      "initialNodeId": "PP20251"
+    },
+    {
+      "vehicleId": "fork-002",
+      "initialNodeId": "CP25093"
+    },
+    {
+      "vehicleId": "fork-003",
+      "initialNodeId": "AP24852"
+    },
+    {
+      "vehicleId": "fork-004",
+      "initialNodeId": "PP25102"
+    }
+  ],
+  "tasks": [
+    {
+      "taskId": "T01",
+      "payloadId": "pallet-01",
+      "releaseTimeMs": 0,
+      "pickupBin": "B-R1-6-4-5",
+      "dropoffBin": "B-R2-6-1-9"
+    },
+    {
+      "taskId": "T02",
+      "payloadId": "pallet-02",
+      "releaseTimeMs": 0,
+      "pickupBin": "B-R2-6-1-10",
+      "dropoffBin": "B-R1-6-2-5"
+    },
+    {
+      "taskId": "T03",
+      "payloadId": "pallet-03",
+      "releaseTimeMs": 0,
+      "pickupBin": "B-R2-6-1-4",
+      "dropoffBin": "B-R1-7-2-5"
+    },
+    {
+      "taskId": "T04",
+      "payloadId": "pallet-04",
+      "releaseTimeMs": 0,
+      "pickupBin": "B-R1-5-5-5",
+      "dropoffBin": "B-R2-6-1-3"
+    },
+    {
+      "taskId": "T05",
+      "payloadId": "pallet-05",
+      "releaseTimeMs": 20000,
+      "pickupBin": "B-R2-6-1-6",
+      "dropoffBin": "B-R1-6-5-5"
+    },
+    {
+      "taskId": "T06",
+      "payloadId": "pallet-06",
+      "releaseTimeMs": 20000,
+      "pickupBin": "B-R1-6-3-5",
+      "dropoffBin": "B-R2-6-1-8"
+    },
+    {
+      "taskId": "T07",
+      "payloadId": "pallet-07",
+      "releaseTimeMs": 45000,
+      "pickupBin": "B-R2-6-1-2",
+      "dropoffBin": "B-R2-6-1-12"
+    },
+    {
+      "taskId": "T08",
+      "payloadId": "pallet-08",
+      "releaseTimeMs": 45000,
+      "pickupBin": "B-R1-7-1-5",
+      "dropoffBin": "B-R2-6-1-5"
+    },
+    {
+      "taskId": "T09",
+      "payloadId": "pallet-09",
+      "releaseTimeMs": 300000,
+      "pickupNodeId": "AP20894",
+      "dropoffNodeId": "AP20229"
+    },
+    {
+      "taskId": "T10",
+      "payloadId": "pallet-10",
+      "releaseTimeMs": 300000,
+      "pickupNodeId": "AP20892",
+      "dropoffNodeId": "AP20229"
+    },
+    {
+      "taskId": "T11",
+      "payloadId": "pallet-11",
+      "releaseTimeMs": 385000,
+      "pickupNodeId": "AP20228",
+      "dropoffNodeId": "AP20898"
+    },
+    {
+      "taskId": "T12",
+      "payloadId": "pallet-12",
+      "releaseTimeMs": 385000,
+      "pickupNodeId": "AP20232",
+      "dropoffNodeId": "AP20898"
+    },
+    {
+      "taskId": "T13",
+      "payloadId": "pallet-13",
+      "releaseTimeMs": 470000,
+      "pickupNodeId": "AP20229",
+      "dropoffNodeId": "AP20896"
+    },
+    {
+      "taskId": "T14",
+      "payloadId": "pallet-14",
+      "releaseTimeMs": 470000,
+      "pickupNodeId": "AP20229",
+      "dropoffNodeId": "AP20893"
+    },
+    {
+      "taskId": "T15",
+      "payloadId": "pallet-15",
+      "releaseTimeMs": 555000,
+      "pickupNodeId": "AP20893",
+      "dropoffNodeId": "AP20228"
+    },
+    {
+      "taskId": "T16",
+      "payloadId": "pallet-16",
+      "releaseTimeMs": 555000,
+      "pickupNodeId": "AP20891",
+      "dropoffNodeId": "AP20228"
+    }
+  ]
+}
