@@ -142,6 +142,10 @@ function describe(reason) {
     parts.join(':').replace('>', ' → ');
   if (reason.owner) {
     const car = nameOf(reason.owner);
+    if (reason.reason === 'dead_end_occupied')
+      return '在巷外等待 ' + car + ' 完全驶离单口巷道 · ' + resource;
+    if (reason.reason === 'oncoming_no_turn_lane')
+      return '等待对向车辆 ' + car + ' 驶离禁原地旋转通道 · ' + resource;
     if (reason.reason === 'would_lock_aisle')
       return '待 ' + car + ' 驶离' + resource + '，避免堵死通道';
     if (reason.from_ms != null)
@@ -161,6 +165,7 @@ function describe(reason) {
   const labels = {
     no_directed_route: '暂无可达路线',
     no_station_exit: '工位出口不可用',
+    no_aisle_exit: '暂无完整的驶离巷道路线',
     no_standby_point: '暂无可用且可到达的待命点',
     temporarily_closed: '资源临时关闭',
     waiting_for_lower_cost_route: '等待更低代价的路线'

@@ -80,6 +80,79 @@ class DispatchTests(unittest.TestCase):
                 self.assertEqual(replay(sim)[0]["cleared"], 1)
                 self.assertEqual(any(s.dst == "Y" for s in sim.cars["V"].history), detours)
 
+    def test_wait_at_single_exit_instead_of_shuttling_in_a_blind_aisle(self):
+        road = floor(
+            {"S": (0, 0), "bay": (-1, 0), "end": (-2, 0), "P": (8, 0), "D": (16, 0), "E": (24, 0)},
+            [("S", "bay"), ("bay", "end"), ("end", "bay"), ("bay", "S"),
+             ("S", "P"), ("P", "D"), ("D", "E")], ["P", "D"], {"P": "park"},
+        )
+        self.assertEqual([e.dst for _, e in road.routes("S", 0, "P", False)], ["P"])
+        self.assertEqual([e.dst for _, e in road.routes("S", 0, "end", False)], ["bay"])
+        for has_job in (False, True):
+            with self.subTest(has_job=has_job):
+                sim = Dispatch(road, [vehicle("V", "S")], stop_cost_ms=20000)
+                sim.close("edge:S>P", 0, 30000)
+                if has_job:
+                    sim.submit(order())
+                sim.advance(29999)
+                self.assertFalse(any(s.kind == "drive" and s.start < 30000 for s in sim.cars["V"].history))
+                sim.advance(70000)
+                drives = [s for s in sim.cars["V"].history if s.kind == "drive"]
+                self.assertEqual((drives[0].src, drives[0].dst, drives[0].start), ("S", "P", 30000))
+                self.assertEqual(replay(sim)[0]["cleared"], int(has_job))
+
+    def test_detour_that_initially_heads_away_uses_its_real_completion_cost(self):
+        road = floor(
+            {"S": (0, 0), "B": (-2, 0), "C": (-2, 10), "P": (8, 0), "D": (16, 0), "E": (24, 0)},
+            [("S", "B"), ("B", "S"), ("S", "P"), ("B", "C"), ("C", "P"),
+             ("P", "D"), ("D", "E")], ["P", "D"],
+        )
+        at, heading = 0, 0
+        for src, dst in (("S", "B"), ("B", "C"), ("C", "P")):
+            steps = road.move(road.edges[src, dst], heading, False, dst == "P", at, None)
+            at, heading = steps[-1].end, steps[-1].end_heading
+        options = {e.dst: t for t, e in road.routes("S", 0, "P", False)}
+        self.assertEqual(options["B"], at)
+        sim = Dispatch(road, [vehicle("V", "S")])
+        sim.close("edge:S>P", 0, at * 2)
+        job = sim.submit(order())
+        sim.advance(at * 3)
+        self.assertEqual(job.picked, at + job.pickup_ms)
+        self.assertEqual([s.dst for s in sim.cars["V"].history if s.kind == "drive"],
+                         ["B", "C", "P", "D", "E"])
+        self.assertEqual(replay(sim)[0]["cleared"], 1)
+
+    def test_detour_is_rechecked_against_current_traffic_at_the_next_junction(self):
+        road = floor(
+            {"S": (0, 0), "B": (-0.4, 0), "C": (-0.4, 3), "P": (8, 0),
+             "D": (16, 0), "E": (24, 0), "X": (4, -0.8), "Y": (4, -1.8), "Z": (4, -8)},
+            [("S", "B"), ("B", "S"), ("S", "P"), ("B", "C"), ("C", "P"),
+             ("P", "D"), ("D", "E"), ("X", "Y"), ("Y", "Z")], ["P", "D", "X", "Y"],
+        )
+        road.headings["X"] = road.headings["Y"] = -math.pi / 2
+        for moves_away in (False, True):
+            with self.subTest(moves_away=moves_away):
+                sim = Dispatch(road, [vehicle("work", "S"), vehicle("peer", "X")], review_ms=15000)
+                sim.submit({**order("peer-job", "X", "Y"), "pickupServiceMs": 300 if moves_away else 60000})
+                sim.submit(order())
+                sim.advance(45000)
+                path = [s.dst for s in sim.cars["work"].history if s.kind == "drive"]
+                self.assertEqual(path, ["B", "S", "P", "D", "E"] if moves_away else ["B", "C", "P", "D", "E"])
+                self.assertEqual(replay(sim)[0]["cleared"], 1 + int(moves_away))
+
+    def test_long_blockage_alone_does_not_send_the_vehicle_into_a_dead_end(self):
+        road = floor(
+            {"S": (0, 0), "bay": (-1, 0), "P": (8, 0), "D": (16, 0), "X": (4, 0.7)},
+            [("S", "bay"), ("bay", "S"), ("S", "P"), ("P", "D")], ["P", "D"],
+        )
+        sim = Dispatch(road, [vehicle("carrier", "S"), vehicle("parked", "X")])
+        job = sim.submit(order())
+        sim.advance(3 * sim.recovery_ms)
+        self.assertTrue(sim.cars["carrier"].recovering)
+        self.assertEqual(job.block.owner, "parked")
+        self.assertEqual(sim.cars["carrier"].history, [])
+        self.assertEqual(replay(sim)[0]["travelM"], 0)
+
     def test_inherited_priority_and_transactional_backtracking(self):
         # The shorter J->P yield would cross the requester. J->X clears the junction.
         road = floor(
@@ -175,7 +248,9 @@ class DispatchTests(unittest.TestCase):
         road = floor(
             {"A": (-5, 0), "B": (5, 0), "C": (0, -5), "D": (0, 5)}, [("A", "B"), ("C", "D")], []
         )
-        sim = Dispatch(road, [vehicle("EW", "A"), vehicle("NS", "C")])
+        sim = Dispatch(road, [
+            vehicle("EW", "A"), {**vehicle("NS", "C"), "initialHeadingRad": math.pi / 2},
+        ])
         sim.cars["EW"].history = list(road.move(road.edges["A", "B"], 0, False, False, 0, None))
         sim.cars["NS"].history = list(
             road.move(road.edges["C", "D"], math.pi / 2, False, False, 0, None)
@@ -228,6 +303,39 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(paced[0].end, 2000)
         self.assertEqual(extra, 2000 - motion.end)
         self.assertEqual(planner.pace("follow", (motion,), {"lead": (opposite,)}), ((motion,), 0))
+
+    def test_short_following_edges_release_space_as_the_leader_moves(self):
+        road = floor(
+            {"A": (0, 0), "B": (4, 0), "C": (8, 0), "D": (4, 4)},
+            [("A", "B"), ("B", "C"), ("B", "A"), ("B", "D")], [],
+        )
+        follow = Action("drive", "A", "B", 0, 0, 0, 3000)
+        lead = Action("drive", "B", "C", 0, 0, 0, 3000)
+        turn_across = Action("drive", "B", "D", math.pi / 2, math.pi / 2, 0, 3000)
+        oncoming = Action("drive", "B", "A", math.pi, math.pi, 0, 3000)
+        self.assertTrue(road.conflicts(follow, lead))
+        self.assertEqual(fit(road, "follow", (follow,), {"lead": (lead,)}, ()), ((follow,), None))
+        self.assertEqual(list(road.conflict_windows(follow, turn_across)), [(0, 3000, 0, 3000)])
+        self.assertEqual(list(road.conflict_windows(follow, oncoming)), [(0, 3000, 0, 3000)])
+        self.assertEqual(list(road.conflict_windows(follow, park("B", 0, 0, 3000))), [(0, 3000, 0, 3000)])
+
+    def test_safe_slow_following_is_kept_beyond_the_next_review(self):
+        road = floor(
+            {"A": (0, 0), "B": (4, 0), "C": (7, 0), "D": (9, 0),
+             "E": (4, 8), "F": (4, 16)},
+            [("A", "B"), ("B", "E"), ("E", "F"), ("C", "D")], ["B", "E"],
+        )
+        sim = Dispatch(road, [vehicle("follow", "A"), vehicle("lead", "C")])
+        lead = Action("drive", "C", "D", 0, 0, 0, 4000)
+        sim.cars["lead"].plan = (lead,)
+        sim.cars["lead"].history.append(lead)
+        job = sim.submit(order(pickup="B", dropoff="E"))
+        sim.advance(0)
+        (first,) = sim.cars["follow"].plan
+        self.assertEqual((first.kind, first.start, first.end), ("drive", 0, 8000))
+        self.assertEqual(job.vehicle, "follow")
+        sim.advance(30000)
+        self.assertEqual(replay(sim)[0]["cleared"], 1)
 
     def test_new_order_interrupts_return_at_end_of_issued_segment(self):
         links = [("P", "D"), ("D", "E"), ("E", "J"), ("J", "H")]
@@ -287,6 +395,9 @@ class DispatchTests(unittest.TestCase):
         for row in case["tasks"][:4]:
             sim.submit(row)
         sim.advance(20000)
+        first = next(s for s in sim.cars["fork-004"].history if s.kind == "drive")
+        self.assertEqual((first.src, first.dst), ("PP25102", "LM24046"))
+        self.assertGreater(first.start, 0)
         self.assertEqual(len(sim.snapshot()["tasks"]), 4)
         for row in case["tasks"][4:]:
             sim.submit(row)
@@ -297,26 +408,20 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual((len(sim.cars), metrics["completed"], metrics["cleared"]), (4, 16, 16))
         self.assertEqual(metrics["parkedVehicles"], 4)
         self.assertEqual(metrics["resourceOverlaps"], 0)
+        self.assertEqual((len(road.no_turn_nodes), len(road.no_turn_edges)), (11, 14))
+        self.assertFalse(any(
+            step.kind == "turn" and step.src in road.no_turn_nodes
+            for car in sim.cars.values() for step in car.history
+        ))
         self.assertSetEqual(
             {v.node for v in sim.cars.values()}, {"PP20251", "PP25102", "AP24846", "AP24852"}
         )
         self.assertEqual(road.standby_points["CP25093"], "charge")
-        a, b = (sim.orders[name] for name in ("T09", "T10"))
-        self.assertEqual(a.dropoff, b.dropoff)
-        self.assertNotEqual(a.vehicle, b.vehicle)
-        self.assertLess(b.cleared, a.delivered)
-        self.assertFalse(any(s["task"] == "T05" and 110000 <= s["startMs"] < 125000 for s in stops))
-        escape = next(
-            e
-            for e in sim.events
-            if e["kind"] == "recovery" and e["reason"] == "wait_cycle" and e["task"] == "T09"
-        )
-        self.assertTrue(
-            any(
-                s.src == escape["node"] and s.start == escape["timeMs"] and s.kind == "drive"
-                for s in sim.cars[escape["vehicle"]].history
-            )
-        )
+        for left, right in (("T09", "T10"), ("T11", "T12"), ("T15", "T16")):
+            first, second = sorted((sim.orders[left], sim.orders[right]), key=lambda j: j.delivered)
+            self.assertEqual(first.dropoff, second.dropoff)
+            self.assertLessEqual(first.cleared, second.delivered - second.dropoff_ms)
+        self.assertEqual(sum(not s["beforeStart"] for s in stops), metrics["stopCount"])
         for row in sim.snapshot()["tasks"]:
             self.assertLess(row["deliveredMs"], row["clearedMs"])
             self.assertEqual(row["status"], "completed")
@@ -345,3 +450,15 @@ class DispatchTests(unittest.TestCase):
         sim.advance(case["endTimeMs"])
         metrics, _ = replay(sim)
         self.assertEqual((metrics["cleared"], metrics["parkedVehicles"]), (16, 4))
+        self.assertEqual(metrics["resourceOverlaps"], 0)
+        escapes = [e for e in sim.events if e.get("reason") == "wait_cycle"]
+        for e in escapes:
+            car = sim.cars[e["vehicle"]]
+            issued = e["timeMs"]
+            batch_end = next(end for start, end in car.commitments if start == issued)
+            self.assertTrue(
+                any(
+                    a.kind == "drive" and a.src == e["node"] and issued <= a.start < batch_end
+                    for a in car.history
+                )
+            )

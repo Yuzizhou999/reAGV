@@ -19,7 +19,8 @@ def main():
     args = parser.parse_args()
     # 场景可以预先登记未来的运单，调度器按仿真时钟逐批释放。
     case = json.loads(args.scenario.read_bytes())
-    sim = Dispatch(Warehouse.load(args.map), case["vehicles"], **case.get("settings", {}))
+    road = Warehouse.load(args.map, **case.get("mapSettings", {}))
+    sim = Dispatch(road, case["vehicles"], **case.get("settings", {}))
     for c in case.get("closures", []):
         sim.close(c["resource"], c["startMs"], c["endMs"], c.get("reason", "temporarily_closed"))
     for row in case["tasks"]:

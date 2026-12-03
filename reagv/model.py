@@ -1,31 +1,11 @@
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from math import inf
+from typing import TYPE_CHECKING
 
+from .motion import DEFAULT_MOTION, Action, VehicleMotion
 
-@dataclass(frozen=True, slots=True)
-class Action:
-    # 朝向以弧度表示，占用采用仿真毫秒的半开区间 [start, end)。
-    kind: str  # 动作类型，如行驶、转向、等待、装货或卸货
-    src: str  # 起点导航节点 ID
-    dst: str  # 终点导航节点 ID
-    heading: float  # 起始车头朝向
-    end_heading: float  # 结束车头朝向
-    start: int  # 动作开始时刻
-    end: int | float  # 动作结束时刻，inf 表示持续占位
-    job: str | None = None  # 所属订单 ID
-    dock: str | None = None  # 离站期间仍占用的卸货工位 ID
-    standby: str | None = None  # 回泊目标点 ID
-
-    def shift(self, ms):
-        return replace(self, start=self.start + ms, end=self.end + ms)
-
-    @property
-    def resource(self):
-        if self.kind == "drive":
-            return f"edge:{self.src}>{self.dst}"
-        if self.kind in {"pickup", "dropoff"}:
-            return f"station:{self.src}"
-        return f"node:{self.src}"
+if TYPE_CHECKING:
+    from .warehouse import DeadEndAisle
 
 
 def park(node, heading, start, end=inf, job=None):
@@ -56,6 +36,8 @@ class Order:
     delivered: int | None = None  # 卸货完成时刻
     cleared: int | None = None  # 车身完全离开放货工位的时刻
     block: Block | None = None  # 当前阻塞详情
+    pickup_bin: str | None = None
+    dropoff_bin: str | None = None
 
 
 @dataclass
@@ -73,6 +55,17 @@ class Vehicle:
     standby_node: str | None = None  # 分配的待命点 ID
     standby_reason: Block | None = None  # 待命或回泊受阻详情
     visited: dict[str, int] = field(default_factory=dict)  # 当前目标下各节点的到访次数
+    motion: VehicleMotion = DEFAULT_MOTION
+    bypassed: dict[str, tuple[Action, ...]] = field(default_factory=dict)  # 当前目标下因车辆占用而绕开的出边
+    aisles: set["DeadEndAisle"] = field(default_factory=set)  # 车辆尚未完全退出的单口巷道
+
+    @property
+    def speeds(self):
+        return self.motion.speeds
+
+    @property
+    def block(self):
+        return self.job.block if self.job else self.standby_reason
 
     def pose(self, at):
         if self.plan:
@@ -82,6 +75,6 @@ class Vehicle:
                     "edge": step.resource,
                     "from": step.src,
                     "to": step.dst,
-                    "fraction": round((at - step.start) / (step.end - step.start), 4),
+                    "fraction": round(step.fraction_at(at), 4),
                 }
         return {"node": self.node}

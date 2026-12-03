@@ -2,9 +2,60 @@
 
 from collections import defaultdict
 from dataclasses import replace
-from itertools import combinations
+from itertools import combinations, pairwise
+from math import inf, isclose, pi
 
 from .model import park
+from .motion import ANGLE_EPS, angle
+
+
+def _check_speed(action, edge, loaded, speeds, observed_until):
+    # Reconstruct the executed speed on every interval where either the command
+    # or the map changes speed. An acceptable average can hide a local violation.
+    sections = edge.speed_sections or ((1.0, inf, inf),)
+    last = action.fraction_at(observed_until)
+    bounds = {0.0, last}
+    bounds.update(end for end, _, _ in sections if end < last)
+    bounds.update(distance for _, distance in action.timing if distance < last)
+    nominal = speeds.nominal(edge.reverse, loaded)
+    limits = iter(sections)
+    zone_end, empty_cap, loaded_cap = next(limits)
+    for start, end in pairwise(sorted(bounds)):
+        if start >= zone_end:
+            zone_end, empty_cap, loaded_cap = next(limits)
+        cap = min(nominal, loaded_cap if loaded else empty_cap)
+        minimum_ms = (end - start) * edge.length * 1000 / cap
+        actual_ms = action.offset_at(end) - action.offset_at(start)
+        if actual_ms < minimum_ms and not isclose(actual_ms, minimum_ms, abs_tol=1e-8):
+            raise ValueError(f"{action.resource}: 行驶速度超过上限 {cap:g} m/s")
+
+
+def _check_heading(road, motion, step, incoming):
+    if step.kind == "turn":
+        if step.src != step.dst:
+            if (step.src, step.dst) in road.no_turn_edges:
+                raise ValueError(f"{step.src} → {step.dst}: 禁止原地旋转")
+            raise ValueError("原地转向必须位于单个节点")
+        if step.src in road.no_turn_nodes:
+            raise ValueError(f"{step.src}: 禁止原地旋转")
+    if abs(angle(incoming, step.heading)) > ANGLE_EPS:
+        raise ValueError(f"{step.src}: 相邻动作车头朝向不连续")
+    if step.kind == "drive":
+        edge = road.edges[step.src, step.dst]
+        if not edge.length and abs(angle(step.heading, step.end_heading)) > ANGLE_EPS:
+            raise ValueError(f"{step.resource}: 零长度路段禁止原地旋转")
+        if not (motion.can_track(step.heading, edge.entry, edge.length)
+                and motion.can_track(edge.exit, step.end_heading, edge.length)):
+            raise ValueError(f"{step.resource}: 行驶衔接超出车辆航向容差")
+        if step.tracking_bound_rad is not None:
+            required = motion.tracking_bound_rad if edge.length else 0.0
+            if not required <= step.tracking_bound_rad <= pi:
+                raise ValueError(f"{step.resource}: 行驶预留包络与车辆偏角范围不符")
+    elif step.kind != "turn" and abs(angle(step.heading, step.end_heading)) > ANGLE_EPS:
+        raise ValueError(f"{step.src}: 静止动作改变车头朝向")
+    if step.kind in ("pickup", "dropoff") and step.src not in road.free_heading:
+        if abs(angle(step.heading, road.headings[step.src])) > ANGLE_EPS:
+            raise ValueError(f"{step.src}: 装卸朝向不符合工位要求")
 
 
 def replay(sim):
@@ -23,6 +74,7 @@ def replay(sim):
                 break
             if s.src != node or s.start < cursor:
                 raise ValueError(f"{vid}: 不连续的动作 {s}")
+            _check_heading(sim.road, car.motion, s, heading)
             if cursor < s.start:
                 timeline.append(park(node, heading, cursor, s.start))
             end = min(sim.now, s.end)
@@ -40,21 +92,32 @@ def replay(sim):
                     or not job.release <= job.assigned <= s.start
                 ):
                     raise ValueError(f"{s.job}: 动作与到单、派车记录不符")
+            if s.kind in ("pickup", "dropoff"):
+                if not s.job:
+                    raise ValueError(f"{vid}: 装卸动作缺少订单")
+                if s.kind == "pickup":
+                    bin_name, station = job.pickup_bin, job.pickup
+                else:
+                    bin_name, station = job.dropoff_bin, job.dropoff
+                if (s.bin_name != bin_name or s.src != station
+                        or sim.road.station(bin_name or station, s.kind) != station):
+                    raise ValueError(f"{s.job}: 装卸动作与订单货位不一致")
             if s.kind == "drive":
                 edge = sim.road.edges[s.src, s.dst]
-                traveled = edge.length * (end - s.start) / (s.end - s.start)
+                _check_speed(s, edge, cargo is not None, car.speeds, end)
+                traveled = edge.length * s.fraction_at(end)
                 lengths += traveled
                 if s.standby:
                     standby_length += traveled
             if end == s.end:
                 if s.kind == "pickup":
-                    if cargo or leaving or s.src != job.pickup or job.id in picked:
-                        raise ValueError(f"{vid}: 取货顺序或工位错误")
+                    if cargo or leaving or job.id in picked:
+                        raise ValueError(f"{vid}: 取货顺序错误")
                     cargo = job.id
                     picked[cargo] = end
                 elif s.kind == "dropoff":
-                    if cargo != s.job or s.src != job.dropoff:
-                        raise ValueError(f"{vid}: 卸货顺序或工位错误")
+                    if cargo != s.job:
+                        raise ValueError(f"{vid}: 卸货顺序错误")
                     delivered[cargo] = end
                     leaving, cargo = cargo, None
                     dock_pose = park(s.src, s.heading, end)

@@ -44,20 +44,18 @@ def build_payload(sim, metrics, stops, case, map_name):
                 "reservations": reservations,
             }
         )
-    documents = {t["taskId"]: t for t in case["tasks"]}
     orders = []
     for t in sim.orders.values():
         if t.release > sim.now:
             continue
-        doc = documents[t.id]
         orders.append(
             {
                 "id": t.id,
                 "pallet": t.pallet,
                 "pickup": t.pickup,
                 "dropoff": t.dropoff,
-                "pickupBin": doc.get("pickupBin", t.pickup),
-                "dropoffBin": doc.get("dropoffBin", t.dropoff),
+                "pickupBin": t.pickup_bin or t.pickup,
+                "dropoffBin": t.dropoff_bin or t.dropoff,
                 "car": t.vehicle,
                 "release": t.release,
                 "assigned": t.assigned,

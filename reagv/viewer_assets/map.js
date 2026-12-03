@@ -190,6 +190,15 @@ class RoadMap {
       (k) => u * u * (e.b[k] - e.a[k]) + 2 * u * t * (e.c[k] - e.b[k]) + t * t * (e.d[k] - e.c[k])
     );
   }
+  angleBetween(from, to) {
+    const tau = 2 * Math.PI;
+    return ((((to - from + Math.PI) % tau) + tau) % tau) - Math.PI;
+  }
+  tangentHeading(e, t) {
+    const [dx, dy] = this.tangent(e, t);
+    if (dx || dy) return Math.atan2(dy, dx);
+    return Math.atan2(e.d[1] - e.a[1], e.d[0] - e.a[0]);
+  }
   edgeLength(e) {
     if (!e.lengths) {
       let old = e.a,
@@ -210,13 +219,13 @@ class RoadMap {
     let i = 1;
     while (i < 32 && e.lengths[i] < goal) i++;
     const t = (i - 1 + (goal - e.lengths[i - 1]) / (e.lengths[i] - e.lengths[i - 1] || 1)) / 32;
-    const tangent = this.tangent(e, t),
-      reverse = e.reverse ? Math.PI : 0;
-    const travelHeading =
-      tangent[0] || tangent[1]
-        ? Math.atan2(tangent[1], tangent[0])
-        : (fraction === 1 ? action.end_heading : action.heading) - reverse;
-    return { p: this.curve(e, t), heading: travelHeading + reverse, travelHeading };
+    const reverse = e.reverse ? Math.PI : 0;
+    e.entry ??= this.tangentHeading(e, 0) + reverse;
+    e.exit ??= this.tangentHeading(e, 1) + reverse;
+    const travelHeading = this.tangentHeading(e, t);
+    const correction = (1 - fraction) * this.angleBetween(e.entry, action.heading)
+      + fraction * this.angleBetween(e.exit, action.end_heading);
+    return { p: this.curve(e, t), heading: travelHeading + reverse + correction, travelHeading };
   }
   pose(car, t) {
     const a = car.actions;
@@ -236,12 +245,22 @@ class RoadMap {
   }
   turnAngle(s) {
     // The simulator resolves exactly half a turn in the negative direction.
-    const tau = 2 * Math.PI;
-    return ((((s.end_heading - s.heading + Math.PI) % tau) + tau) % tau) - Math.PI;
+    return this.angleBetween(s.heading, s.end_heading);
+  }
+  distanceFraction(s, elapsed) {
+    if (!s.timing?.length) return elapsed;
+    let t0 = 0, d0 = 0;
+    for (const [t1, d1] of s.timing) {
+      if (elapsed <= t1) return d0 + ((elapsed - t0) / (t1 - t0)) * (d1 - d0);
+      t0 = t1;
+      d0 = d1;
+    }
+    return d0 + ((elapsed - t0) / (1 - t0)) * (1 - d0);
   }
   actionPose(s, t) {
     const f = (t - s.start) / (s.end - s.start);
-    if (s.kind === 'drive') return { ...this.onEdge(s, f), node: null, step: s };
+    if (s.kind === 'drive')
+      return { ...this.onEdge(s, this.distanceFraction(s, f)), node: null, step: s };
     return {
       p: this.points[s.src],
       heading: s.heading + this.turnAngle(s) * f,
@@ -258,7 +277,14 @@ class RoadMap {
       const edge = this.edges.get(action.src + '>' + action.dst),
         length = this.edgeLength(edge);
       const chord = Math.hypot(edge.d[0] - edge.a[0], edge.d[1] - edge.a[1]);
-      steps = length - chord < 1e-8 ? 1 : Math.max(4, Math.ceil((length * fraction) / 0.15));
+      const start = this.distanceFraction(action, (from - action.start) / (action.end - action.start));
+      const end = this.distanceFraction(action, (to - action.start) / (action.end - action.start));
+      const angularSteps = Math.ceil(Math.abs(this.turnAngle(action)) * (end - start) / (Math.PI / 36));
+      steps = length - chord < 1e-8 ? Math.max(1, angularSteps)
+        : Math.max(4, angularSteps, Math.ceil((length * (end - start)) / 0.15));
+      return Array.from({ length: steps + 1 }, (_, i) =>
+        this.onEdge(action, start + ((end - start) * i) / steps)
+      );
     }
     steps = Math.max(1, steps);
     return Array.from({ length: steps + 1 }, (_, i) =>

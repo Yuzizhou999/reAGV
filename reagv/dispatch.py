@@ -5,8 +5,7 @@ from math import inf, isfinite
 
 from .model import Block, Order, Vehicle, park
 from .pibt import PIBT
-from .traffic import Closure
-from .warehouse import turn_ms
+from .traffic import DEAD_END_OCCUPIED, ONCOMING_NO_TURN_LANE, Closure
 
 
 class Dispatch:
@@ -25,7 +24,12 @@ class Dispatch:
         for row in vehicles:
             vid = row["vehicleId"]
             node = row["initialNodeId"].removeprefix("fork:")
-            car = Vehicle(vid, node, row.get("initialHeadingRad", road.headings[node]))
+            car = Vehicle(
+                vid, node, row.get("initialHeadingRad", road.headings[node]),
+                motion=road.default_motion.for_vehicle(row),
+            )
+            if node in road.aisle_at:
+                car.aisles.add(road.aisle_at[node])
             if vid in self.cars or any(
                 road.conflicts(park(node, car.heading, 0), park(v.node, v.heading, 0))
                 for v in self.cars.values()
@@ -50,8 +54,8 @@ class Dispatch:
         def endpoint(role):
             node = row.get(role + "NodeId")
             name = row.get(role + "Bin")
-            station = self.road.station(name if name is not None else node)
-            if node is not None and self.road.station(node) != station:
+            station = self.road.station(name if name is not None else node, role)
+            if name is not None and node is not None and self.road.station(node, role) != station:
                 raise ValueError(f"货位与导航点不一致: {name}, {node}")
             return station
 
@@ -63,6 +67,8 @@ class Dispatch:
             row.get("releaseTimeMs", self.now),
             row.get("pickupServiceMs", 5000),
             row.get("dropoffServiceMs", 5000),
+            pickup_bin=row.get("pickupBin"),
+            dropoff_bin=row.get("dropoffBin"),
         )
         if job.id in self.orders:
             raise ValueError(f"重复任务: {job.id}")
@@ -129,14 +135,9 @@ class Dispatch:
         # 掩码表示已经用掉的车辆，每个掩码保存对应的最低成本和派单组合。
         matches = {0: (0, ())}
         for job in pending:
-            # 载货段成本
-            loaded = self.road.trip_time(
-                job.pickup, self.road.headings[job.pickup], job.dropoff, True
-            )
             # 估计空驶、载货和装卸总时间，扣掉等待时长以照顾较早到达的订单。
             costs = [
-                self.road.trip_time(v.node, v.heading, job.pickup, False)
-                + loaded
+                self.road.transport_time(v.node, v.heading, job.pickup, job.dropoff, motion=v.motion)
                 + job.pickup_ms
                 + job.dropoff_ms
                 - (self.now - job.release)
@@ -167,12 +168,13 @@ class Dispatch:
 
     def _start_goal(self, car, goal):
         car.last_progress, car.recovering = self.now, False
-        car.best_remaining = self.road.trip_time(car.node, car.heading, goal, False)
+        car.best_remaining = self.road.trip_time(car.node, car.heading, goal, False, motion=car.motion)
         car.visited = {car.node: 1}
+        car.bypassed.clear()
 
     def _record_progress(self, car, goal, loaded):
         # 只有剩余时间低于当前目标的历史最小值，才刷新进度时刻。
-        cost = self.road.trip_time(car.node, car.heading, goal, loaded)
+        cost = self.road.trip_time(car.node, car.heading, goal, loaded, motion=car.motion)
         if cost < car.best_remaining:
             car.best_remaining, car.last_progress, car.recovering = cost, self.now, False
         car.visited[car.node] = car.visited.get(car.node, 0) + 1
@@ -180,11 +182,7 @@ class Dispatch:
     def needs_standby(self, car):
         goal = car.standby_node
         return goal is not None and (
-            car.node != goal
-            or (
-                goal not in self.road.free_heading
-                and turn_ms(car.heading, self.road.headings[goal])
-            )
+            car.node != goal or self.road.goal_alignment_ms(goal, car.heading, motion=car.motion) != 0
         )
 
     def _assign_standby(self):
@@ -219,7 +217,9 @@ class Dispatch:
             reachable = (
                 (points[n] == "charge", cost, n)
                 for n in available
-                if isfinite(cost := self.road.trip_time(car.node, car.heading, n, False))
+                if isfinite(cost := self.road.trip_time(
+                    car.node, car.heading, n, False, motion=car.motion
+                ))
             )
             choice = min(reachable, default=None)
             if choice:
@@ -255,18 +255,24 @@ class Dispatch:
         while car.plan and car.plan[0].end == self.now:
             s, car.plan = car.plan[0], car.plan[1:]
             car.node, car.heading = s.dst, s.end_heading
+            aisle = self.road.aisle_at.get(car.node)
+            pose = park(car.node, car.heading, self.now)
+            car.aisles = {a for a in car.aisles if a == aisle or self.road.blocks_aisle_mouth(a, pose)}
+            if aisle is not None:
+                car.aisles.add(aisle)
             job = car.job
             if s.kind == "pickup":
                 job.picked, car.last_progress = self.now, self.now
                 car.visited, car.best_remaining, car.recovering = {}, inf, False
+                car.bypassed.clear()
                 self.log("picked", job, car.id, node=car.node)
             elif s.kind == "dropoff":
                 job.delivered = self.now
                 self.log("delivered", job, car.id, node=car.node)
             elif s.kind == "drive":
                 if job and job.delivered is not None:
-                    # 离站是同批动作的尾部，最后一段结束后车辆才可接新单。
-                    if not car.plan:
+                    # 离开工位后释放订单。后续已承诺的出巷路线结束才能重新派车。
+                    if not car.plan or car.plan[0].dock != s.dock:
                         job.cleared, car.job = self.now, None
                         self.log("cleared", job, car.id, node=car.node)
                 elif job:
@@ -324,10 +330,11 @@ class Dispatch:
         # 长时间无进展且有车辆阻挡或重复到访时，允许扩大绕行范围。
         for v in self.cars.values():
             job = v.job
-            blocker = job.block if job else v.standby_reason
+            blocker = v.block
             if (
                 (job.delivered is None if job else self.needs_standby(v))
                 and not v.recovering
+                and (blocker is None or blocker.reason not in {DEAD_END_OCCUPIED, ONCOMING_NO_TURN_LANE})
                 and self.now - v.last_progress >= self.recovery_ms
                 and ((blocker and blocker.owner) or any(n > 1 for n in v.visited.values()))
             ):
@@ -362,6 +369,7 @@ class Dispatch:
         for vid, decision in chosen.items():
             car = self.cars[vid]
             car.plan += decision.steps
+            car.bypassed = decision.bypassed
             car.history.extend(decision.steps)
             car.commitments.append((self.now, decision.steps[-1].end))
             if decision.steps[0].kind == "wait":
@@ -418,6 +426,10 @@ class Dispatch:
                 {
                     "taskId": t.id,
                     "payloadId": t.pallet,
+                    "pickupNodeId": t.pickup,
+                    "dropoffNodeId": t.dropoff,
+                    "pickupBin": t.pickup_bin,
+                    "dropoffBin": t.dropoff_bin,
                     "status": status,
                     "vehicle": t.vehicle,
                     "reason": asdict(t.block) if t.block else None,

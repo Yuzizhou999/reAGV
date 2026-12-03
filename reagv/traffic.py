@@ -5,6 +5,9 @@ from math import inf
 
 from .model import Block, park
 
+DEAD_END_OCCUPIED = "dead_end_occupied"
+ONCOMING_NO_TURN_LANE = "oncoming_no_turn_lane"
+
 
 @dataclass(frozen=True)
 class Closure:
