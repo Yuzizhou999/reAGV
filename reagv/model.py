@@ -67,6 +67,15 @@ class Vehicle:
     def block(self):
         return self.job.block if self.job else self.standby_reason
 
+    @property
+    def routing_goal(self):
+        """Derive (destination, loaded leg, onward destination) from the active job."""
+        if self.job is None:
+            return self.standby_node, False, None
+        if self.job.picked is None:
+            return self.job.pickup, False, self.job.dropoff
+        return self.job.dropoff, True, None
+
     def pose(self, at):
         if self.plan:
             step = self.plan[0]

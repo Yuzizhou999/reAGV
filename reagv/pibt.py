@@ -63,10 +63,8 @@ class PIBT:
                 for e in self.road.outgoing[node]
                 if (steps := self.road.move(e, heading, False, False, ready, None, motion=car.motion))
             ], None
-        loaded = job is not None and job.picked is not None
-        goal = (job.dropoff if loaded else job.pickup) if job else car.standby_node
+        goal, loaded, onward = car.routing_goal
         job_id = job.id if job else None
-        onward = job.dropoff if job and not loaded else None
         # 已到目标点
         if self.road.can_finish(node, heading, goal, onward, motion=car.motion):
             pose = self.road.goal_pose(node, heading, motion=car.motion)
@@ -117,22 +115,17 @@ class PIBT:
             ]
         if not routes:
             # 沿正常通行时的路线寻找导致目标不可达的关闭资源。
-            here, direction = node, heading
-            while not self.road.can_finish(here, direction, goal, onward, motion=car.motion):
-                normal = self.road.routes(here, direction, goal, loaded, motion=car.motion,
-                                          onward=onward, allow_retrace=True)
-                if not normal:
-                    break
-                edge = normal[0][1]
+            normal = self.road.shortest_route(node, heading, goal, loaded, ready,
+                                              motion=car.motion, onward=onward)
+            for step in normal or ():
+                if step.kind != "drive":
+                    continue
                 for c in self.sim.closures:
                     if (
-                        c.resource in {f"edge:{here}>{edge.dst}", f"node:{edge.dst}"}
+                        c.resource in {step.resource, "node:" + step.dst}
                         and c.start <= ready < c.end
                     ):
                         return [], Block(c.reason, c.resource, until=c.end)
-                if self.road.can_finish(edge.dst, edge.exit, goal, onward, motion=car.motion, arriving=edge):
-                    break
-                here, direction = edge.dst, edge.exit
             return [], Block("no_directed_route", "node:" + goal)
         choices = []
         for cost, e in routes:
@@ -231,8 +224,7 @@ class PIBT:
         pose = park(tail.dst, tail.end_heading, tail.end)
         current = paths[car.id][-1]
         aisle_at = self.road.aisle_at
-        job = car.job
-        goal = (job.pickup if job.picked is None else job.dropoff) if job else car.standby_node
+        goal, _, _ = car.routing_goal
         destination = aisle_at.get(goal)
         entering = {aisle_at[s.dst] for s in steps if s.dst in aisle_at} - car.aisles
         for vid, path in paths.items():
@@ -262,23 +254,23 @@ class PIBT:
                         return Block(ONCOMING_NO_TURN_LANE, "node:" + entering.dst, peer)
         return None
 
+    def fit_candidate(self, car, actions, paths):
+        """Apply the same occupancy and traffic checks to every issued candidate."""
+        steps, cause = fit(self.road, car.id, actions, paths, self.sim.closures)
+        if steps:
+            lock = self.dead_end_lock(car, steps, paths) or self.no_turn_lane_lock(car.id, steps, paths)
+            if lock is None and any(s.kind == "drive" for s in steps):
+                lock = self.aisle_lock(car.id, steps, paths)
+            if lock is not None:
+                return (), lock
+        return steps, cause
+
     def route_is_clear(self, car, node, heading, ready, paths):
         """A recovered vehicle can resume its shortest route once the obstruction clears."""
-        job = car.job
-        loaded = job is not None and job.picked is not None
-        goal = (job.dropoff if loaded else job.pickup) if job else car.standby_node
-        onward = job.dropoff if job and not loaded else None
-        route = []
-        while not self.road.can_finish(node, heading, goal, onward, motion=car.motion):
-            options = self.road.routes(node, heading, goal, loaded, motion=car.motion,
-                                       onward=onward, allow_retrace=True)
-            if not options:
-                return False
-            edge = options[0][1]
-            terminal = self.road.can_finish(edge.dst, edge.exit, goal, onward, motion=car.motion, arriving=edge)
-            steps = self.road.move(edge, heading, loaded, terminal, ready, None, motion=car.motion)
-            route.extend(steps)
-            node, heading, ready = edge.dst, steps[-1].end_heading, steps[-1].end
+        goal, loaded, onward = car.routing_goal
+        route = self.road.shortest_route(node, heading, goal, loaded, ready, motion=car.motion, onward=onward)
+        if route is None:
+            return False
         if not route:
             return True
         feasible, _ = fit(self.road, car.id, route, paths, self.sim.closures)
@@ -296,16 +288,16 @@ class PIBT:
         recovery = vid in self.escape or (
             car.recovering and (inherited or not self.route_is_clear(car, node, heading, ready, paths))
         )
+        # 放宽成本不一定允许折返；只有清路或处理互等时才允许回访起始状态。
+        allow_retrace = inherited or vid in self.escape or (recovery and vid in self.blocking_peers)
         new_stop = self.sim.stop_cost_ms if self.sim.was_moving(car, ready) else 0
         wait_cost = max(1, self.next_review - self.now) + new_stop
-        # 解堵中的车可能要连续退让数段，直到被它挡住的车辆能通过。
-        clearing = inherited or vid in self.escape or (recovery and vid in self.blocking_peers)
-        bypassed = {} if clearing else self.still_blocked(car, ready, paths)
+        bypassed = {} if allow_retrace else self.still_blocked(car, ready, paths)
         # 没有临时关闭时，可用相同的等待代价提前剪掉更慢的绕行候选。
         timed_closures = any(c.end > ready for c in self.sim.closures)
         max_extra_ms = inf if inherited or recovery or timed_closures else wait_cost
         options, reason = self.options(car, node, heading, ready, inherited,
-                                       allow_retrace=clearing, max_extra_ms=max_extra_ms, avoid=frozenset(bypassed))
+                                       allow_retrace=allow_retrace, max_extra_ms=max_extra_ms, avoid=frozenset(bypassed))
         if not options:
             return None, reason
         # 常规规划比较绕行与等到下一轮的成本，让行和解堵放宽上限。
@@ -332,18 +324,8 @@ class PIBT:
                 paced, extra = (
                     self.pace(vid, actions, trial_paths) if not inherited else (actions, 0)
                 )
-                steps, cause = fit(self.road, vid, paced, trial_paths, self.sim.closures)
-                if steps and (lock := self.dead_end_lock(car, steps, trial_paths)):
-                    steps, cause = (), lock
-                if steps and (lock := self.no_turn_lane_lock(vid, steps, trial_paths)):
-                    steps, cause = (), lock
-                if (
-                    steps
-                    and any(s.kind == "drive" for s in steps)
-                    and (lock := self.aisle_lock(vid, steps, trial_paths))
-                ):
-                    steps, cause = (), lock
-                if (not clearing and cause and cause.reason == "vehicle_occupancy"
+                steps, cause = self.fit_candidate(car, paced, trial_paths)
+                if (not allow_retrace and cause and cause.reason == "vehicle_occupancy"
                         and all(s.kind in {"drive", "turn"} for s in actions) and target != node):
                     bypassed[resource] = actions
                 if steps:
@@ -413,10 +395,8 @@ class PIBT:
                 continue
             escapes = self.idle_aisle_departures(car, car.node, car.heading, self.now)
             for actions in sorted(escapes, key=lambda steps: (steps[-1].end, steps[-1].dst)):
-                steps, cause = fit(self.road, car.id, actions, paths, self.sim.closures)
-                if (not steps or (steps[0].kind == "wait" and steps[0].end - self.now > self.sim.review_ms)
-                        or self.dead_end_lock(car, steps, paths) or self.no_turn_lane_lock(car.id, steps, paths)
-                        or self.aisle_lock(car.id, steps, paths)):
+                steps, cause = self.fit_candidate(car, actions, paths)
+                if not steps or (steps[0].kind == "wait" and steps[0].end - self.now > self.sim.review_ms):
                     continue
                 paths[car.id] = occupancy(car, steps)
                 chosen[car.id] = Decision(steps, cause, waiting, {})
@@ -426,24 +406,16 @@ class PIBT:
         self.escape = escape
         paths, chosen, blocked = self.paths.copy(), {}, {}
         # 按最后推进时刻和到单时间排序，回泊车辆排在搬运车辆之后。
-        active = sorted(
-            (
-                v
-                for v in self.sim.cars.values()
-                if v.job and v.job.delivered is None and self.eligible(v)
-            ),
-            key=lambda v: (v.last_progress, v.job.release, v.id),
-        )
-        active.extend(
-            sorted(
-                (
-                    v
-                    for v in self.sim.cars.values()
-                    if not v.job and not v.plan and self.sim.needs_standby(v)
-                ),
-                key=lambda v: (v.last_progress, v.id),
-            )
-        )
+        active = []
+        for car in self.sim.cars.values():
+            if car.job:
+                ready = car.job.delivered is None and self.eligible(car)
+            else:
+                ready = not car.plan and self.sim.needs_standby(car)
+            if ready:
+                active.append(car)
+        active.sort(key=lambda car: (car.job is None, car.last_progress,
+                                     car.job.release if car.job else 0, car.id))
         for car in active:
             if car.id in chosen:
                 continue

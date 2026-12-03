@@ -1,22 +1,18 @@
-"""Directed SMAP roads, heading-aware travel times and forklift swept footprints."""
+"""Directed roads, heading-aware travel times and forklift swept footprints."""
 
 import heapq
 import itertools
-import json
 import math
-from base64 import b64decode
 from bisect import bisect_left
-from cmath import phase
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from pathlib import Path
 
 from shapely.geometry import MultiPoint, Polygon
 
 from .model import park
-from .motion import DEFAULT_MOTION, VehicleMotion, angle, turn_ms as turn_ms
-from .speed import DEFAULT_SPEEDS, SpeedZone, ZoneIndex
+from .motion import DEFAULT_MOTION, VehicleMotion, angle
+from .speed import DEFAULT_SPEEDS, ZoneIndex
 
 HALF_LENGTH_M, HALF_WIDTH_M = 1.0, 0.5
 CORNER_RADIUS_M = math.hypot(HALF_LENGTH_M, HALF_WIDTH_M)
@@ -53,61 +49,6 @@ def tangent(controls, t):
     a, b, c, d = controls
     u = 1 - t
     return (b - a) * u * u + 2 * (c - b) * t * u + (d - c) * t * t
-
-
-def smap_json_property(row, key):
-    for prop in row.get("property", ()):
-        if prop["key"] == key:
-            try:
-                raw = prop.get("stringValue") or b64decode(prop.get("value", ""), validate=True)
-                if not isinstance(raw, (str, bytes)):
-                    raise ValueError("需要 JSON 文本")
-                return json.loads(raw) if raw.strip() else None
-            except (TypeError, ValueError) as error:
-                raise ValueError(f"{row.get('instanceName')!r} 的 {key} 配置无效") from error
-    return None
-
-
-def smap_bin_operations(row):
-    tasks = smap_json_property(row, "binTask")
-    if tasks is None:
-        return None
-    if not isinstance(tasks, list) or any(not isinstance(task, dict) for task in tasks):
-        raise ValueError(f"货位 {row['instanceName']!r} 的 binTask 应为作业列表")
-    roles = set()
-    for task in tasks:
-        for key, operation, role in (
-            ("load", "ForkLoad", "pickup"),
-            ("unload", "ForkUnload", "dropoff"),
-        ):
-            spec = task.get(key)
-            if isinstance(spec, dict) and spec.get("operation") == operation:
-                roles.add(role)
-    return frozenset(roles)
-
-
-def smap_speed_zones(areas):
-    def mps(prop):
-        value = prop.get("doubleValue", prop.get("stringValue", prop.get("int32Value")))
-        limit = float(str(value).strip().removesuffix("m/s").strip())
-        if not math.isfinite(limit) or limit <= 0:
-            raise ValueError(f"限速须为有限的正数，收到 {value!r}")
-        return limit
-
-    for area in areas:
-        props = {p["key"]: p for p in area.get("property", ())}
-        try:
-            if area["className"] == "SafeSpeedLimitArea":
-                empty = loaded = mps(props["MaxSpeed"])
-            elif area["className"] == "AdvancedArea" and props.keys() & {"maxspeed", "loadMaxSpeed"}:
-                empty = mps(props["maxspeed"]) if "maxspeed" in props else math.inf
-                loaded = mps(props["loadMaxSpeed"]) if "loadMaxSpeed" in props else empty
-            else:
-                continue
-            polygon = Polygon([(p["x"], p["y"]) for p in area["posGroup"]])
-            yield SpeedZone(polygon, empty, loaded)
-        except (KeyError, ValueError, TypeError) as error:
-            raise ValueError(f"无效的 SMAP 限速区域 {area.get('instanceName')!r}: {error}") from error
 
 
 @dataclass(frozen=True)
@@ -331,88 +272,25 @@ class Warehouse:
         """Build an empty vehicle's route all the way past the mouth."""
         outward = dict(zip(aisle.nodes, (aisle.mouth, *aisle.nodes)))
 
-        def extend(here, direction, ready, steps, visited):
-            edges = (self.edges[here, outward[here]],) if here in outward else self.outgoing[here]
-            for edge in edges:
-                if edge.dst in visited or (here not in outward and edge.dst in outward):
-                    continue
-                motion_steps = self.move(edge, direction, False, False, ready, job, motion=motion)
-                if not motion_steps:
-                    continue
-                last = motion_steps[-1]
-                route = steps + motion_steps
-                if last.dst in outward or self.blocks_aisle_mouth(aisle, park(last.dst, last.end_heading, last.end)):
-                    yield from extend(last.dst, last.end_heading, last.end, route, visited | {last.dst})
-                else:
-                    yield route
+        def exits(here):
+            if here in outward:
+                return (self.edges[here, outward[here]],)
+            return (edge for edge in self.outgoing[here] if edge.dst not in outward)
 
-        return extend(node, heading, at, (), {node})
+        return self._exit_paths(
+            node, heading, at, job, motion=motion, exits=exits,
+            cleared=lambda pose: pose.src not in outward and not self.blocks_aisle_mouth(aisle, pose),
+        )
 
     @classmethod
     def load(cls, path, *, heading_tolerance_deg=DEFAULT_HEADING_TOLERANCE_DEG):
-        data = json.loads(Path(path).read_bytes())
+        from .smap import read_smap
 
-        def xy(p):
-            return complex(p["x"], p["y"])
-
-        no_turn_nodes, no_turn_edges = set(), set()
-        points, headings, stations, free_heading, standby_points = {}, {}, set(), set(), {}
-        for p in data["advancedPointList"]:
-            name = p["instanceName"]
-            points[name], headings[name] = xy(p["pos"]), p.get("dir", 0.0)
-            if p.get("ignoreDir"):
-                free_heading.add(name)
-            kind = p["className"]
-            if kind == "ActionPoint":
-                stations.add(name)
-            properties = smap_json_property(p, "M4define") or {}
-            if properties.get("rotateNotAllowed"):
-                no_turn_nodes.add(name)
-            if kind == "ChargePoint":
-                standby_points[name] = "charge"
-            elif kind == "ParkPoint" or properties.get("parkAllowed"):
-                standby_points[name] = "park"
-        bins, operations = {}, {}
-        for group in data.get("binLocationsList", ()):
-            for row in group["binLocationList"]:
-                name = row["instanceName"]
-                bins[name] = row["pointName"]
-                operations[name] = smap_bin_operations(row)
-        edges = []
-        for row in data["advancedCurveList"]:
-            src, dst = (row[k]["instanceName"] for k in ("startPos", "endPos"))
-            if (smap_json_property(row, "M4define") or {}).get("rotateNotAllowed"):
-                no_turn_edges.add((src, dst))
-            a, b, c, d = points[src], xy(row["controlPos1"]), xy(row["controlPos2"]), points[dst]
-            controls = (a, b, c, d)
-            samples = [bezier(controls, i / 32) for i in range(33)]
-            length = sum(abs(y - x) for x, y in itertools.pairwise(samples))
-            reverse = any(p["key"] == "direction" and p["int32Value"] == 1 for p in row["property"])
-            # 倒行仍沿地图有向边移动，车头与行进切线相反。
-            offset = math.pi if reverse else 0
-            entry = phase((b - a) or (d - a)) + offset
-            exit_heading = phase((d - c) or (d - a)) + offset
-            edges.append(Edge(src, dst, controls, length, entry, exit_heading, reverse))
-        return cls(
-            points, headings, stations, bins, edges, free_heading, bin_operations=operations,
-            standby_points=standby_points,
-            speed_zones=smap_speed_zones(data.get("advancedAreaList", ())),
-            no_turn_nodes=no_turn_nodes, no_turn_edges=no_turn_edges,
-            heading_tolerance_deg=heading_tolerance_deg,
-        )
+        return cls(**read_smap(path), heading_tolerance_deg=heading_tolerance_deg)
 
     def _vehicle_motion(self, motion, speeds):
         model = self.default_motion if motion is None else motion
         return model if speeds is None else replace(model, speeds=speeds)
-
-    def alignment_ms(self, node, heading, target, *, motion=None):
-        """Stationary time needed to join a moving road segment at this node."""
-        model = self.default_motion if motion is None else motion
-        return model.pivot_ms(heading, target, node not in self.no_turn_nodes, distance=math.inf)
-
-    def entry_ms(self, edge, heading, *, motion=None):
-        model = self.default_motion if motion is None else motion
-        return model.entry_ms(edge, heading, edge.src not in self.no_turn_nodes)
 
     def goal_pose(self, node, heading, *, motion=None, arriving=None):
         model = self.default_motion if motion is None else motion
@@ -423,16 +301,15 @@ class Warehouse:
     def goal_alignment_ms(self, node, heading, *, motion=None):
         return self.goal_pose(node, heading, motion=motion).turn_ms
 
-    def finish_cost(self, node, heading, onward, speeds=None, arriving=None, *, motion=None):
-        motion = self._vehicle_motion(motion, speeds)
+    def finish_cost(self, node, heading, onward, *, motion, arriving=None):
         pose = self.goal_pose(node, heading, motion=motion, arriving=arriving)
         if onward is None or not math.isfinite(pose.turn_ms):
             return pose.turn_ms
         return pose.turn_ms + self.trip_time(node, pose.final_heading, onward, True, motion=motion)
 
-    def can_finish(self, node, heading, goal, onward=None, speeds=None, arriving=None, *, motion=None):
+    def can_finish(self, node, heading, goal, onward=None, *, motion, arriving=None):
         return node == goal and math.isfinite(
-            self.finish_cost(node, heading, onward, speeds, arriving, motion=motion)
+            self.finish_cost(node, heading, onward, motion=motion, arriving=arriving)
         )
 
     def station(self, value, role=None):
@@ -452,9 +329,8 @@ class Warehouse:
             raise ValueError(f"{value} 未配置{label}作业")
         return node
 
-    def suffix(self, goal, loaded, closed=frozenset(), *, motion=None, speeds=None, onward=None):
+    def suffix(self, goal, loaded, closed=frozenset(), *, motion, onward=None):
         """Cost from the end of each directed edge, retaining its arrival heading."""
-        motion = self._vehicle_motion(motion, speeds)
         key = (goal, loaded, closed, motion, onward)
         if key in self._routes:
             return self._routes[key]
@@ -551,6 +427,22 @@ class Warehouse:
         routes = self.routes(node, heading, goal, loaded, motion=motion, onward=onward, allow_retrace=True)
         return routes[0][0] if routes else math.inf
 
+    def shortest_route(self, node, heading, goal, loaded, start, *, motion, onward=None):
+        """Build normal minimum-time motion, or return None when no route exists."""
+        route = []
+        while not self.can_finish(node, heading, goal, onward, motion=motion):
+            options = self.routes(node, heading, goal, loaded, motion=motion,
+                                  onward=onward, allow_retrace=True)
+            if not options:
+                return None
+            edge = options[0][1]
+            terminal = self.can_finish(edge.dst, edge.exit, goal, onward, motion=motion, arriving=edge)
+            steps = self.move(edge, heading, loaded, terminal, start, None, motion=motion)
+            route.extend(steps)
+            last = steps[-1]
+            node, heading, start = last.dst, last.end_heading, last.end
+        return tuple(route)
+
     def transport_time(self, node, heading, pickup, dropoff, speeds=None, *, motion=None):
         return self.trip_time(node, heading, pickup, False, motion=motion, speeds=speeds, onward=dropoff)
 
@@ -563,29 +455,34 @@ class Warehouse:
         return motion.traverse(e, heading, loaded, start, job,
                                entry_turn_allowed=e.src not in self.no_turn_nodes, arrival=arrival)
 
-    def departures(self, dock, heading, start, job, *, motion=None, speeds=None):
-        """Reserve enough outgoing road for the whole vehicle to clear the dock."""
-        station = park(dock, heading, start)
-        motion = self._vehicle_motion(motion, speeds)
-
+    def _exit_paths(self, node, heading, start, job, *, motion, exits, cleared):
+        """Expand legal empty-vehicle moves until the final body pose clears a region."""
         def extend(node, direction, at, steps, visited):
-            for edge in self.outgoing[node]:
+            for edge in exits(node):
                 if edge.dst in visited:
                     continue
                 steps_out = self.move(edge, direction, False, False, at, job, motion=motion)
                 if not steps_out:
                     continue
-                route = steps + tuple(replace(s, dock=dock) for s in steps_out)
+                route = steps + steps_out
                 last = route[-1]
-                # 若出口处停车仍覆盖卸货工位，就继续沿有向边找下一段。
-                if self.conflicts(station, park(last.dst, last.end_heading, last.end)):
+                if cleared(park(last.dst, last.end_heading, last.end)):
+                    yield route
+                else:
                     yield from extend(
                         last.dst, last.end_heading, last.end, route, visited | {last.dst}
                     )
-                else:
-                    yield route
 
-        return extend(dock, heading, start, (), {dock})
+        return extend(node, heading, start, (), {node})
+
+    def departures(self, dock, heading, start, job, *, motion=None, speeds=None):
+        """Reserve enough outgoing road for the whole vehicle to clear the dock."""
+        station = park(dock, heading, start)
+        for steps in self._exit_paths(
+            dock, heading, start, job, motion=self._vehicle_motion(motion, speeds),
+            exits=self.outgoing.__getitem__, cleared=lambda pose: not self.conflicts(station, pose),
+        ):
+            yield tuple(replace(step, dock=dock) for step in steps)
 
     def aisle_departures(self, aisle, dock, heading, start, job, *, motion):
         """Extend each way to clear the dock to the first pose outside the aisle."""

@@ -166,14 +166,19 @@ class Dispatch:
             job.vehicle, job.assigned = car.id, self.now
             self.log("assigned", job, car.id)
 
-    def _start_goal(self, car, goal):
+    def _start_goal(self, car, goal=None):
+        # 取货后的新阶段从首次行驶建立进度基准；派单和回泊从当前位置建立。
         car.last_progress, car.recovering = self.now, False
-        car.best_remaining = self.road.trip_time(car.node, car.heading, goal, False, motion=car.motion)
-        car.visited = {car.node: 1}
+        car.best_remaining = (
+            inf if goal is None
+            else self.road.trip_time(car.node, car.heading, goal, False, motion=car.motion)
+        )
+        car.visited = {} if goal is None else {car.node: 1}
         car.bypassed.clear()
 
-    def _record_progress(self, car, goal, loaded):
+    def _record_progress(self, car):
         # 只有剩余时间低于当前目标的历史最小值，才刷新进度时刻。
+        goal, loaded, _ = car.routing_goal
         cost = self.road.trip_time(car.node, car.heading, goal, loaded, motion=car.motion)
         if cost < car.best_remaining:
             car.best_remaining, car.last_progress, car.recovering = cost, self.now, False
@@ -262,9 +267,8 @@ class Dispatch:
                 car.aisles.add(aisle)
             job = car.job
             if s.kind == "pickup":
-                job.picked, car.last_progress = self.now, self.now
-                car.visited, car.best_remaining, car.recovering = {}, inf, False
-                car.bypassed.clear()
+                job.picked = self.now
+                self._start_goal(car)
                 self.log("picked", job, car.id, node=car.node)
             elif s.kind == "dropoff":
                 job.delivered = self.now
@@ -275,11 +279,8 @@ class Dispatch:
                     if not car.plan or car.plan[0].dock != s.dock:
                         job.cleared, car.job = self.now, None
                         self.log("cleared", job, car.id, node=car.node)
-                elif job:
-                    goal = job.dropoff if job.picked is not None else job.pickup
-                    self._record_progress(car, goal, job.picked is not None)
-                elif car.standby_node:
-                    self._record_progress(car, car.standby_node, False)
+                elif job or car.standby_node:
+                    self._record_progress(car)
 
     @staticmethod
     def was_moving(car, at):
